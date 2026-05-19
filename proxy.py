@@ -230,6 +230,299 @@ def _convert_tools(tools: list) -> list:
     return cc_tools
 
 
+# ─── Request Conversion: Anthropic Messages → Chat Completions ─────────────
+
+def convert_messages_request(body: dict) -> dict:
+    """Convert an Anthropic Messages API request to Chat Completions format."""
+    messages = []
+
+    system = body.get("system")
+    if system:
+        system_text = _convert_anthropic_system(system)
+        if system_text:
+            messages.append({"role": "system", "content": system_text})
+
+    pending_tool_calls = []
+
+    for msg in body.get("messages", []):
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+
+        if role == "assistant":
+            assistant_msg: dict[str, Any] = {"role": "assistant"}
+            if pending_tool_calls:
+                assistant_msg["tool_calls"] = pending_tool_calls
+                pending_tool_calls = []
+            text_content, tool_calls = _convert_anthropic_content_blocks(content)
+            if text_content:
+                assistant_msg["content"] = text_content
+            else:
+                assistant_msg["content"] = None
+            if tool_calls:
+                assistant_msg.setdefault("tool_calls", [])
+                assistant_msg["tool_calls"].extend(tool_calls)
+            messages.append(assistant_msg)
+            continue
+
+        if pending_tool_calls:
+            messages.append({"role": "assistant", "content": None, "tool_calls": pending_tool_calls})
+            pending_tool_calls = []
+
+        if role == "user":
+            # Check if content contains tool_results (these go as separate tool messages)
+            tool_results = _convert_anthropic_tool_results(content)
+            if tool_results:
+                # If there's also text content alongside tool_results, add it first
+                text_content = _convert_anthropic_content_to_text(content)
+                if text_content:
+                    messages.append({"role": "user", "content": text_content})
+                for tool_result in tool_results:
+                    messages.append(tool_result)
+            else:
+                messages.append({"role": "user", "content": _convert_anthropic_content_to_text(content)})
+            continue
+
+        tool_results = _convert_anthropic_tool_results(content)
+        for tool_result in tool_results:
+            messages.append(tool_result)
+
+    if pending_tool_calls:
+        messages.append({"role": "assistant", "content": None, "tool_calls": pending_tool_calls})
+
+    cc_req: dict[str, Any] = {
+        "model": body.get("model", ""),
+        "messages": messages,
+        "stream": True,
+    }
+
+    if "max_tokens" in body:
+        cc_req["max_tokens"] = body["max_tokens"]
+    if "temperature" in body:
+        cc_req["temperature"] = body["temperature"]
+
+    tools = body.get("tools")
+    if tools:
+        cc_tools = _convert_anthropic_tools(tools)
+        if cc_tools:
+            cc_req["tools"] = cc_tools
+
+    return cc_req
+
+
+def _convert_anthropic_system(system: Any) -> str:
+    if isinstance(system, str):
+        return system
+    if isinstance(system, list):
+        text_parts = []
+        for part in system:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text_parts.append(part.get("text", ""))
+        return "\n".join(text_parts)
+    return ""
+
+
+def _convert_anthropic_content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        text_parts = []
+        for part in content:
+            if isinstance(part, str):
+                text_parts.append(part)
+            elif isinstance(part, dict) and part.get("type") == "text":
+                text_parts.append(part.get("text", ""))
+        return "\n".join(text_parts)
+    return ""
+
+
+def _convert_anthropic_tool_results(content: Any) -> list[dict]:
+    if not isinstance(content, list):
+        return []
+
+    results = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "tool_result":
+            results.append({
+                "role": "tool",
+                "tool_call_id": part.get("tool_use_id", ""),
+                "content": part.get("content", ""),
+            })
+    return results
+
+
+def _convert_anthropic_content_blocks(content: Any) -> tuple[str, list[dict]]:
+    text_parts = []
+    tool_calls = []
+
+    if isinstance(content, str):
+        return content, tool_calls
+
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, str):
+                text_parts.append(part)
+            elif isinstance(part, dict):
+                part_type = part.get("type", "")
+                if part_type == "text":
+                    text_parts.append(part.get("text", ""))
+                elif part_type == "tool_use":
+                    tool_calls.append({
+                        "id": part.get("id", f"call_{uuid.uuid4().hex[:8]}"),
+                        "type": "function",
+                        "function": {
+                            "name": part.get("name", ""),
+                            "arguments": json.dumps(part.get("input", {}), ensure_ascii=False),
+                        },
+                    })
+
+    return "\n".join(text_parts), tool_calls
+
+
+def _convert_anthropic_tools(tools: list) -> list:
+    cc_tools = []
+    for tool in tools:
+        cc_tools.append({
+            "type": "function",
+            "function": {
+                "name": tool.get("name", ""),
+                "description": tool.get("description", ""),
+                "parameters": tool.get("input_schema", {}),
+            },
+        })
+    return cc_tools
+
+
+# ─── Response Conversion: Chat Completions → Anthropic Messages SSE ─────────
+
+class MessagesEventBuilder:
+    """Builds Anthropic Messages API SSE events from Chat Completions chunks."""
+
+    def __init__(self, model: str = ""):
+        self.message_id = f"msg_{uuid.uuid4().hex[:24]}"
+        self.model = model
+        self.usage = {"input_tokens": 0, "output_tokens": 0}
+        self.current_type = None
+        self.current_index = 0
+        self.tool_calls: dict[int, dict] = {}
+
+    def start(self) -> list[tuple[str, dict]]:
+        return [
+            ("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": self.message_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": self.model,
+                    "stop_reason": None,
+                    "usage": self.usage,
+                },
+            }),
+        ]
+
+    def process_chunk(self, chunk: dict) -> list[tuple[str, dict]]:
+        events = []
+        if "model" in chunk:
+            self.model = chunk["model"]
+
+        choices = chunk.get("choices", [])
+        if not choices:
+            if "usage" in chunk:
+                self.usage["input_tokens"] = chunk["usage"].get("prompt_tokens", 0)
+                self.usage["output_tokens"] = chunk["usage"].get("completion_tokens", 0)
+            return events
+
+        choice = choices[0]
+        delta = choice.get("delta", {})
+        finish_reason = choice.get("finish_reason")
+
+        content = delta.get("content")
+        if content is not None:
+            if self.current_type != "text":
+                self.current_type = "text"
+                self.current_index += 1
+                events.append(("content_block_start", {
+                    "type": "content_block_start",
+                    "index": self.current_index - 1,
+                    "content_block": {"type": "text", "text": ""},
+                }))
+            events.append(("content_block_delta", {
+                "type": "content_block_delta",
+                "index": self.current_index - 1,
+                "delta": {"type": "text_delta", "text": content},
+            }))
+
+        tool_calls = delta.get("tool_calls")
+        if tool_calls:
+            for tc in tool_calls:
+                idx = tc.get("index", 0)
+                tc_id = tc.get("id")
+                tc_name = tc.get("function", {}).get("name", "")
+                args_delta = tc.get("function", {}).get("arguments", "")
+
+                if idx not in self.tool_calls and not tc_id and not tc_name:
+                    if self.tool_calls:
+                        idx = max(self.tool_calls.keys())
+
+                if idx not in self.tool_calls:
+                    if self.current_type == "text":
+                        events.append(("content_block_stop", {
+                            "type": "content_block_stop",
+                            "index": self.current_index - 1,
+                        }))
+                    self.current_type = "tool_use"
+                    self.tool_calls[idx] = {
+                        "id": tc_id or f"call_{uuid.uuid4().hex[:8]}",
+                        "name": tc_name,
+                        "input": "",
+                    }
+                    events.append(("content_block_start", {
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": self.tool_calls[idx]["id"],
+                            "name": tc_name,
+                            "input": {},
+                        },
+                    }))
+                else:
+                    if tc_name and not self.tool_calls[idx]["name"]:
+                        self.tool_calls[idx]["name"] = tc_name
+                    if tc_id and self.tool_calls[idx]["id"].startswith("call_"):
+                        self.tool_calls[idx]["id"] = tc_id
+
+                if args_delta:
+                    self.tool_calls[idx]["input"] += args_delta
+                    events.append(("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "input_json_delta", "partial_json": args_delta},
+                    }))
+
+        if finish_reason:
+            if self.current_type == "text":
+                events.append(("content_block_stop", {
+                    "type": "content_block_stop",
+                    "index": self.current_index - 1,
+                }))
+            elif self.current_type == "tool_use":
+                for idx in sorted(self.tool_calls.keys()):
+                    events.append(("content_block_stop", {
+                        "type": "content_block_stop",
+                        "index": idx,
+                    }))
+            events.append(("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": self.usage.get("output_tokens", 0)},
+            }))
+            events.append(("message_stop", {"type": "message_stop"}))
+
+        return events
+
+
 # ─── Response Conversion: Chat Completions → Responses API Events ───────────
 
 class ResponsesEventBuilder:
@@ -677,6 +970,94 @@ async def _send_sse(response: web.StreamResponse, event_type: str, data: dict):
     await response.write(payload.encode())
 
 
+# ─── HTTP Handler: POST /v1/messages ────────────────────────────────────────
+
+async def handle_messages_post(request: web.Request) -> web.StreamResponse:
+    """Handle POST /v1/messages - convert and proxy Anthropic Messages API."""
+    upstream_url = request.app["upstream_url"]
+    api_key = request.headers.get("x-api-key", "")
+    if not api_key:
+        auth = request.headers.get("Authorization", "")
+        api_key = auth.replace("Bearer ", "") if auth else ""
+    if not api_key:
+        api_key = request.app.get("api_key", "")
+
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+
+    log.info(f"POST /v1/messages model={body.get('model')} messages={len(body.get('messages', []))}")
+
+    cc_request = convert_messages_request(body)
+    log.debug(f"Converted messages request: model={cc_request['model']} messages={len(cc_request['messages'])}")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    builder = MessagesEventBuilder(model=cc_request.get("model", ""))
+
+    response = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
+    await response.prepare(request)
+
+    for event_type, event_data in builder.start():
+        await _send_sse(response, event_type, event_data)
+
+    try:
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            async with client.stream(
+                "POST",
+                f"{upstream_url}/chat/completions",
+                json=cc_request,
+                headers=headers,
+            ) as upstream_resp:
+                if upstream_resp.status_code != 200:
+                    error_body = await upstream_resp.aread()
+                    log.error(f"Upstream error {upstream_resp.status_code}: {error_body[:500]}")
+                    await _send_sse(response, "message_delta", {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "error"},
+                        "usage": {"output_tokens": 0},
+                    })
+                    await _send_sse(response, "message_stop", {"type": "message_stop"})
+                    return response
+
+                async for line in upstream_resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data_str = line[6:]
+                    if data_str.strip() == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    events = builder.process_chunk(chunk)
+                    for event_type, event_data in events:
+                        await _send_sse(response, event_type, event_data)
+
+    except Exception as e:
+        log.error(f"Messages upstream error: {e}")
+        await _send_sse(response, "message_delta", {
+            "type": "message_delta",
+            "delta": {"stop_reason": "error"},
+            "usage": {"output_tokens": 0},
+        })
+        await _send_sse(response, "message_stop", {"type": "message_stop"})
+
+    return response
+
+
 # ─── WebSocket Handler: /v1/responses ───────────────────────────────────────
 
 async def handle_responses_ws(request: web.Request) -> web.WebSocketResponse:
@@ -831,6 +1212,7 @@ def create_app(upstream_url: str, api_key: str = "") -> web.Application:
     # Routes
     app.router.add_get("/v1/responses", handle_responses_ws)
     app.router.add_post("/v1/responses", handle_responses_post)
+    app.router.add_post("/v1/messages", handle_messages_post)
     app.router.add_get("/v1/models", handle_models)
     app.router.add_get("/health", handle_health)
 
