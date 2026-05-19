@@ -1,0 +1,15 @@
+[Unit]
+Description=Codex Responses API Proxy (Responses→Chat Completions)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/codex-proxy/venv/bin/python %h/codex-proxy/proxy.py --port 15800 --upstream http://your-api-host:port/v1 --api-key YOUR_API_KEY
+WorkingDirectory=%h/codex-proxy
+Restart=on-failure
+RestartSec=3
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target
